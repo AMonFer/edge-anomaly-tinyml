@@ -1,0 +1,45 @@
+# --- Agentes e IA (estrictamente local) ---
+AGENTS.md
+.agent/
+.antigravity/
+CLAUDE.md
+.cursorrules
+*.agent.md
+
+# --- Datos pesados, modelos y bases locales ---
+02_ml_compression/data/raw/*
+!02_ml_compression/data/raw/.gitkeep
+02_ml_compression/data/processed/*
+!02_ml_compression/data/processed/.gitkeep
+04_bovine_benchmark/data/*
+!04_bovine_benchmark/data/.gitkeep
+*.sqlite
+*.sqlite3
+*.db
+*.pt
+*.pth
+*.h5
+*.onnx
+*.pkl
+*.parquet
+
+# --- Python y Jupyter ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+
+# --- Arduino / C++ ---
+*.hex
+*.elf
+*.eep
+build/
+
+# --- Secretos, Docker y Sistema Operativo ---
+.env
+.env.local
+.DS_Store
+Thumbs.db
+.vscode/
