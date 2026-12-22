@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
@@ -9,6 +10,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import data_pipeline  # noqa: E402
+import int8_engine  # noqa: E402
 import metrics_eval  # noqa: E402
 
 SAMPLE_CSV = (
@@ -150,6 +152,134 @@ class TestMetricsEval(unittest.TestCase):
         )
         self.assertEqual(len(summary), 1)
         self.assertEqual(summary[0]["top_channel"], "light3_raw")
+
+
+class TestInt8Engine(unittest.TestCase):
+    def _make_tiny_fp32_model(self):
+        return {
+            "dims": [6, 4, 2, 4, 6],
+            "layers": [
+                {
+                    "name": "enc1",
+                    "in_features": 6,
+                    "out_features": 4,
+                    "activation": "relu",
+                    "weight": [
+                        [0.4, -0.2, 0.3, 0.1, -0.5, 0.2],
+                        [-0.3, 0.6, 0.2, -0.1, 0.4, -0.2],
+                        [0.1, 0.2, -0.5, 0.5, 0.3, 0.1],
+                        [-0.2, -0.3, 0.4, 0.2, -0.1, 0.5],
+                    ],
+                    "bias": [0.1, -0.05, 0.02, 0.08],
+                },
+                {
+                    "name": "enc2",
+                    "in_features": 4,
+                    "out_features": 2,
+                    "activation": "relu",
+                    "weight": [
+                        [0.5, -0.3, 0.4, 0.2],
+                        [-0.2, 0.6, 0.1, 0.3],
+                    ],
+                    "bias": [0.05, 0.05],
+                },
+                {
+                    "name": "dec1",
+                    "in_features": 2,
+                    "out_features": 4,
+                    "activation": "relu",
+                    "weight": [
+                        [0.4, -0.2],
+                        [0.3, 0.5],
+                        [-0.1, 0.6],
+                        [0.5, 0.2],
+                    ],
+                    "bias": [0.02, 0.01, 0.03, 0.0],
+                },
+                {
+                    "name": "dec2",
+                    "in_features": 4,
+                    "out_features": 6,
+                    "activation": "linear",
+                    "weight": [
+                        [0.3, -0.2, 0.1, 0.2],
+                        [-0.1, 0.4, 0.2, -0.3],
+                        [0.2, 0.1, -0.4, 0.3],
+                        [0.1, 0.3, 0.2, -0.1],
+                        [-0.2, 0.2, 0.3, 0.1],
+                        [0.1, -0.1, 0.2, 0.2],
+                    ],
+                    "bias": [0.0, 0.05, -0.05, 0.02, -0.02, 0.0],
+                },
+            ],
+        }
+
+    def test_quantize_multiplier_q15_accuracy(self):
+        for real_m in (1e-4, 0.00314159, 0.125, 0.731):
+            m0, shift = int8_engine.quantize_multiplier_q15(real_m)
+            self.assertGreaterEqual(m0, 16384)
+            self.assertLessEqual(m0, 32767)
+            approx = m0 * (2.0 ** (-shift))
+            rel_err = abs(approx - real_m) / real_m
+            self.assertLess(rel_err, 5e-5)
+
+    def test_requantize_fixed_point_sign_and_clamping(self):
+        # 0.5 * 100 = 50 -> + zp(10) = 60
+        m0, shift = int8_engine.quantize_multiplier_q15(0.5)
+        self.assertEqual(int8_engine.requantize_fixed_point(100, m0, shift, 10), 60)
+        self.assertEqual(int8_engine.requantize_fixed_point(-100, m0, shift, 10), -40)
+        # Overflow clamping strictly to [-128, 127]
+        self.assertEqual(int8_engine.requantize_fixed_point(100000, m0, shift, 0), 127)
+        self.assertEqual(int8_engine.requantize_fixed_point(-100000, m0, shift, 0), -128)
+
+    def test_ptq_parity_and_extreme_domain_shift_no_overflow(self):
+        fp32_model = self._make_tiny_fp32_model()
+        Z_calib = [
+            [0.2, -0.5, 0.4, 0.1, -0.3, 0.05],
+            [-0.4, 0.8, -0.6, 0.3, 0.5, -0.05],
+            [0.6, 0.1, 0.9, -0.7, 0.2, 0.02],
+            [-0.1, -0.9, 0.2, 0.8, -0.4, 0.01],
+        ]
+        q_model = int8_engine.quantize_model_ptq(fp32_model, Z_calib)
+
+        # Normal sample: INT8 approx MSE must closely match FP32 MSE
+        z_norm = [0.1, -0.2, 0.3, 0.05, -0.1, 0.01]
+        y_fp32, _ = int8_engine.fp32_forward_with_activations(fp32_model["layers"], z_norm)
+        mse_fp32 = sum((a - b) ** 2 for a, b in zip(z_norm, y_fp32)) / 6.0
+        res_q = int8_engine.int8_forward_and_score(q_model, z_norm)
+        self.assertLess(abs(res_q["mse_approx"] - mse_fp32), 0.05)
+
+        # Extreme S2-like shift (+30.8 sigma on pot): must NOT overflow int32 and must yield high score
+        z_shift = [0.2, -0.3, 0.1, 0.0, -0.2, 30.8]
+        res_shift = int8_engine.int8_forward_and_score(q_model, z_shift)
+        self.assertGreater(res_shift["score_q"], res_q["score_q"] * 100)
+        self.assertEqual(res_shift["x_q_in"][5], 127)  # Clamped to int8 inside network
+        self.assertGreater(res_shift["x_q_raw"][5], 127)  # Unclipped preserved for MSE
+
+    def test_export_c_header_generates_valid_progmem_macros(self):
+        fp32_model = self._make_tiny_fp32_model()
+        Z_calib = [[0.2, -0.5, 0.4, 0.1, -0.3, 0.05], [-0.4, 0.8, -0.6, 0.3, 0.5, -0.05]]
+        q_model = int8_engine.quantize_model_ptq(fp32_model, Z_calib)
+        scaler = data_pipeline.RegularizedStandardScaler(sigma_floor=10.0).fit(
+            [[303, 770, 720, 620, 580, 400], [304, 780, 730, 630, 590, 401]]
+        )
+        gv = [int8_engine.int8_forward_and_score(q_model, Z_calib[0])]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            header_path = int8_engine.export_c_header(
+                q_model,
+                scaler.to_dict(),
+                threshold_q=1234,
+                output_path=Path(tmpdir) / "autoencoder_int8_params.h",
+                model_label="TEST_AE",
+                golden_vectors=gv,
+            )
+            content = header_path.read_text(encoding="utf-8")
+            self.assertIn("#define AUTOENCODER_INT8_PARAMS_H", content)
+            self.assertIn("#define AE_THRESHOLD_SCORE_Q 1234L", content)
+            self.assertIn("static const int8_t AE_ENC1_W[24] PROGMEM", content)
+            self.assertIn("static const int32_t AE_DEC2_B[6] PROGMEM", content)
+            self.assertIn("Golden parity test vectors", content)
 
 
 if __name__ == "__main__":
