@@ -35,6 +35,18 @@
   `host_ts,timestamp_ms,temp_mcu_raw,light1_raw,light2_raw,light3_raw,light4_raw,pot_raw,btn_anomaly`
   - `host_ts`: Local ISO-8601 timestamp added by the Python host logger so day/night cycles remain anchored to wall-clock time even if `millis()` resets.
 
-## 4. Data Contract — Phase 4 (Edge Alert -> Gateway)
-The Arduino does not stream raw continuous readings; it only emits compact event payloads or periodic summaries:
-`ts,score,thr,is_anom,drift` (compact CSV or minimal JSON format to preserve SRAM).
+## 4. Data Contract — Phase 3 -> Phase 4 (Edge Inference -> Offline-First Gateway)
+- **Serial Settings:** `COM3`, `9600 baud`, `5000 ms` sampling cadence (`01_firmware_arduino/inference_int8_phase3/inference_int8_phase3.ino` — **frozen in Phase 4**).
+- **Official Compact Telemetry Line (5 integer CSV fields):**
+  `ts,score,thr,is_anom,drift`
+  - `ts`: Arduino `millis()` timestamp (`uint32_t`).
+  - `score`: Quantized INT8 reconstruction error `score_q` (`int32_t`).
+  - `thr`: Active adaptive threshold `thr_q` (`int32_t`, floor `3000`).
+  - `is_anom`: Binary anomaly flag (`0` = normal, `1` = anomaly).
+  - `drift`: Persistent domain-shift trigger (`1` on sample `30` of sustained alert, triggering auto-recalibration).
+- **Diagnostic / Event Lines (prefixed with `#`, parsed optionally by Gateway):**
+  - `# XAI top=<channel_name> share=<pct>%` — emitted immediately (~`10–20 ms`) after a telemetry line whenever `is_anom == 1`.
+  - `# EVENT drift_detected=1 action=auto_recalibrate` / `# EVENT recalibrate_manual source=<btn_D3|serial_C> ts=<ms>`
+  - `# STATE CALIBRATING n_welford=20` / `# STATE MONITORING thr=<thr_q>`
+  - `# READY ...` / `# GOLDEN PASS 5/5 avg_lat_us=<us>` / `# RAW ...` (when `'V'` verbose mode is enabled).
+- **Phase 4 Outage Simulation Note:** Phase 3 hardware (`D3`, `D8`, `D9`, `D10`) and firmware remain **100% unmodified**. Reserved pins `D4`/`D11` are not wired; network outages are simulated strictly in software (stopping FastAPI + interactive Gateway offline toggle).
